@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<title>Chat Control Visualizer — EU E2EE Scanning</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0a0e1a;color:#c8d6e5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,monospace}
+#app{display:flex;flex-direction:column;height:100%}
+header{display:flex;align-items:center;justify-content:space-between;padding:8px 16px;background:rgba(10,14,26,0.95);border-bottom:1px solid rgba(0,170,255,0.2);flex-shrink:0;z-index:10}
+h1{font-size:14px;font-weight:700;color:#00aaff;letter-spacing:1px}
+h1 span{color:#ff6644}
+#controls{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+button{background:rgba(0,170,255,0.12);border:1px solid rgba(0,170,255,0.3);color:#00aaff;padding:4px 10px;border-radius:4px;font-size:11px;cursor:pointer;font-family:inherit;transition:all .15s}
+button:hover{background:rgba(0,170,255,0.25)}
+button.active{background:rgba(0,170,255,0.35);border-color:#00aaff;box-shadow:0 0 8px rgba(0,170,255,0.3)}
+button.danger{border-color:rgba(255,68,68,0.4);color:#ff4444;background:rgba(255,68,68,0.1)}
+button.danger.active{background:rgba(255,68,68,0.3);border-color:#ff4444}
+#canvas-wrap{flex:1;position:relative;overflow:hidden;min-height:0}
+canvas{width:100%;height:100%;display:block}
+#hud{position:absolute;top:8px;right:8px;background:rgba(10,14,26,0.88);border:1px solid rgba(0,170,255,0.15);border-radius:6px;padding:8px 12px;font-size:11px;line-height:1.7;pointer-events:none;z-index:5}
+#hud div{display:flex;justify-content:space-between;gap:12px}
+#hud .label{color:#667}
+#hud .val{color:#00aaff;font-weight:600}
+#hud .val.warn{color:#ffaa00}
+#hud .val.alert{color:#ff4444}
+#log{position:absolute;bottom:8px;left:8px;max-width:320px;max-height:140px;overflow-y:auto;font-size:10px;line-height:1.6;background:rgba(10,14,26,0.85);border:1px solid rgba(0,170,255,0.1);border-radius:6px;padding:6px 10px;z-index:5}
+#log div{border-bottom:1px solid rgba(255,255,255,0.04);padding:2px 0}
+#log .t{color:#556}
+#log .m{color:#889}
+#log .m.hit{color:#ff6644}
+#toggle-bar{display:flex;gap:8px;padding:6px 16px;background:rgba(10,14,26,0.9);border-top:1px solid rgba(255,68,68,0.15);flex-shrink:0;flex-wrap:wrap;align-items:center}
+#toggle-bar label{font-size:11px;color:#889;display:flex;align-items:center;gap:4px}
+input[type=checkbox]{accent-color:#ff4444}
+input[type=range]{width:80px;accent-color:#00aaff}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+<h1>🔐 Chat<span>Control</span> Visualizer</h1>
+<div id="controls">
+<button data-mode="network" class="active">Network</button>
+<button data-mode="messages">Messages</button>
+<button data-mode="scanner">Scanner</button>
+<button data-mode="compare">Compare</button>
+</div>
+</header>
+<div id="canvas-wrap"><canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="log"></div>
+</div>
+<div id="toggle-bar">
+<label><input type="checkbox" id="chk-control" checked> Chat Control ON</label>
+<label>Keywords: <input type="text" id="kw-input" value="cat,bitcoin,moon" style="width:140px;background:rgba(0,0,0,0.4);border:1px solid rgba(0,170,255,0.2);color:#c8d6e5;padding:2px 6px;border-radius:3px;font-size:11px;font-family:inherit"></label>
+<label>Speed: <input type="range" id="speed" min="0.5" max="3" step="0.5" value="1"> <span id="speed-val">1×</span></label>
+<label><input type="checkbox" id="chk-flags" checked> Show Flagged</label>
+</div>
+</div>
+<script>
+// === Seeded PRNG ===
+const SEED=135;
+let _s=SEED;
+function rng(){_s=(_s*1664525+1013904223)%2147483647;return(_s&0x7fffffff)/0x7fffffff}
+function rngInt(a,b){return a+Math.floor(rng()*(b-a+1))}
+function rngPick(a){return a[rngInt(0,a.length-1)]}
+
+// === State ===
+let mode='network';
+let chatControl=true;
+let speedMul=1;
+let showFlags=true;
+let keywords=['cat','bitcoin','moon'];
+let time=0;
+let particles=[];
+let networkNodes=[];
+let networkEdges=[];
+let events=[];
+let scanAngle=0;
+let flaggedCount=0;
+let totalMessages=0;
+let scannedCount=0;
+
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+let W,H;
+
+function resize(){
+const r=document.getElementById('canvas-wrap').getBoundingClientRect();
+W=canvas.width=r.width*devicePixelRatio;
+H=canvas.height=r.height*devicePixelRatio;
+canvas.style.width=r.width+'px';
+canvas.style.height=r.height+'px';
+ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+}
+resize();
+window.addEventListener('resize',resize);
+
+// === Network Topology ===
+function buildNetwork(){
+networkNodes=[
+{id:'u1',label:'Alice',x:0.15,y:0.25,type:'user'},
+{id:'u2',label:'Bob',x:0.15,y:0.5,type:'user'},
+{id:'u3',label:'Carol',x:0.15,y:0.75,type:'user'},
+{id:'u4',label:'Dave',x:0.5,y:0.2,type:'user'},
+{id:'u5',label:'Eve',x:0.5,y:0.5,type:'user'},
+{id:'u6',label:'Frank',x:0.5,y:0.8,type:'user'},
+{id:'isp',label:'ISP Gateway',x:0.75,y:0.5,type:'isp'},
+{id:'net',label:'Internet',x:0.88,y:0.5,type:'cloud'},
+{id:'srv',label:'Server',x:0.95,y:0.5,type:'server'},
+];
+networkEdges=[
+{from:'u1',to:'isp'},{from:'u2',to:'isp'},{from:'u3',to:'isp'},
+{from:'u4',to:'isp'},{from:'u5',to:'isp'},{from:'u6',to:'isp'},
+{from:'isp',to:'net'},{from:'net',to:'srv'}
+];
+}
+buildNetwork();
+
+// === Particles ===
+const COLORS={
+user:'#00ccff',isp:'#00aaff',cloud:'#334466',server:'#00ff88',
+flag:'#ff4444',normal:'#00aaff',encrypted:'#4488cc',
+keyword:'#ff6644',highlight:'#ffaa00'
+};
+
+function spawnParticle(){
+const uIdx=rngInt(0,networkNodes.length-4);
+const user=networkNodes[uIdx];
+const msgs=['Hey!','LOL','cat pics','bitcoin to the moon','Dinner?','RTFM','Deploy!','Build passing','PR merge','coffee?','AI is here','Quantum computing','NFTs?','DeFi season','Web3 forever'];
+const kwHits=keywords.filter(k=>msgs.some(m=>m.toLowerCase().includes(k)));
+const isFlagged=chatControl&&kwHits.length>0&&rng()<0.35;
+const msg=rngPick(msgs);
+particles.push({
+x:user.x,y:user.y,
+tx:0.95,ty:0.5,
+speed:0.003+rng()*0.002,
+progress:0,
+color:isFlagged?COLORS.flag:COLORS.encrypted,
+size:isFlagged?5:3,
+msg:msg,
+flagged:isFlagged,
+matchedKw:isFlagged?rngPick(kwHits):null,
+trail:[]
+});
+totalMessages++;
+}
+
+function updateParticles(dt){
+const maxP=80;
+if(particles.length<maxP&&rng()<0.1*speedMul)spawnParticle();
+for(let i=particles.length-1;i>=0;i--){
+const p=particles[i];
+p.progress+=p.speed*dt*speedMul;
+const px=p.x+(p.tx-p.x)*p.progress;
+const py=p.y+(p.ty-p.y)*p.progress;
+p.x=px;p.y=py;
+p.trail.push({x:px,y:py,t:time});
+if(p.trail.length>20)p.trail.shift();
+if(p.progress>=1){
+if(p.flagged&&chatControl)flaggedCount++;
+scannedCount++;
+particles.splice(i,1);
+}
+}
+}
+
+// === Events ===
+function addEvent(msg,type){
+events.unshift({msg,t:time,type:type||'info'});
+if(events.length>50)events.pop();
+}
+
+// === Draw helpers ===
+function drawRoundedRect(ctx,x,y,w,h,r){
+ctx.beginPath();
+ctx.moveTo(x+r,y);
+ctx.lineTo(x+w-r,y);ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+ctx.lineTo(x+w,y+h-r);ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+ctx.lineTo(x+r,y+h);ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+ctx.lineTo(x,y+r);ctx.quadraticCurveTo(x,y,x+r,y);
+ctx.closePath();
+}
+
+function nodePos(n){return{x:n.x*W,y:n.y*H}}
+
+// === DRAW: Network Mode ===
+function drawNetwork(){
+ctx.clearRect(0,0,W,H);
+drawGrid();
+const npos=networkNodes.map(n=>nodePos(n));
+
+// Edges
+ctx.strokeStyle='rgba(0,170,255,0.1)';ctx.lineWidth=1;
+networkEdges.forEach(e=>{
+const a=nodePos(networkNodes.find(n=>n.id===e.from));
+const b=nodePos(networkNodes.find(n=>n.id===e.to));
+ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+});
+
+// Nodes
+networkNodes.forEach((n,i)=>{
+const p=nodePos(n);
+const r=n.type==='user'?18:n.type==='isp'?24:n.type==='cloud'?20:n.type==='server'?22:15;
+const glow=n.type==='isp'?0.6:0.3;
+ctx.shadowColor=COLORS[n.type]||'#00aaff';
+ctx.shadowBlur=15*glow;
+ctx.fillStyle=COLORS[n.type]||'#00aaff';
+ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+ctx.fillStyle='#0a0e1a';ctx.font='bold 10px monospace';ctx.textAlign='center';
+ctx.fillText(n.label,p.x,p.y+3.5);
+ctx.fillStyle='#fff';ctx.font='9px monospace';
+ctx.fillText(n.type.toUpperCase(),p.x,p.y+r+10);
+});
+
+// Animated data flow on edges
+const flowT=time*0.5;
+ctx.strokeStyle='rgba(0,204,255,0.4)';ctx.lineWidth=2;
+networkEdges.forEach(e=>{
+const a=nodePos(networkNodes.find(n=>n.id===e.from));
+const b=nodePos(networkNodes.find(n=>n.id===e.to));
+const dx=b.x-a.x,dy=b.y-a.y;
+const len=Math.sqrt(dx*dx+dy*dy);
+const t=flowT%1;
+const fx=a.x+dx*t,fy=a.y+dy*t;
+ctx.beginPath();ctx.arc(fx,fy,4,0,Math.PI*2);ctx.fill();
+});
+
+// Chat Control ON indicator
+if(chatControl){
+ctx.strokeStyle='rgba(255,68,68,0.3)';ctx.lineWidth=2;
+ctx.setLineDash([6,4]);
+const isp=nodePos(networkNodes.find(n=>n.id==='isp'));
+ctx.strokeRect(isp.x-40,isp.y-35,80,70);
+ctx.setLineDash([]);
+ctx.fillStyle='rgba(255,68,68,0.8)';ctx.font='bold 9px monospace';ctx.textAlign='center';
+ctx.fillText('🔍 SCANNING',isp.x,isp.y-40);
+}
+
+// Legend
+ctx.fillStyle='rgba(10,14,26,0.7)';drawRoundedRect(ctx,W-160,H-120,148,108,6);ctx.fill();
+ctx.fillStyle='#889';ctx.font='10px monospace';ctx.textAlign='left';
+ctx.fillText('🔵 User Node',W-150,H-95);
+ctx.fillText('🟢 Server',W-150,H-80);
+ctx.fillText('🟡 ISP Gateway',W-150,H-65);
+ctx.fillText('🔴 Flagged Msg',W-150,H-50);
+ctx.fillText('⚪ Encrypted',W-150,H-35);
+}
+
+// === DRAW: Messages Mode ===
+function drawMessages(){
+ctx.clearRect(0,0,W,H);
+drawGrid();
+
+// Background flow
+ctx.fillStyle='rgba(0,20,40,0.3)';
+ctx.fillRect(0,0,W,H);
+
+// Particles
+particles.forEach(p=>{
+// Trail
+p.trail.forEach((t,i)=>{
+const alpha=i/p.trail.length*0.4;
+ctx.fillStyle=p.flagged?`rgba(255,68,68,${alpha})`:`rgba(0,170,255,${alpha})`;
+ctx.beginPath();ctx.arc(t.x,t.y,2,0,Math.PI*2);ctx.fill();
+});
+// Main particle
+ctx.shadowColor=p.color;ctx.shadowBlur=p.flagged?12:6;
+ctx.fillStyle=p.color;
+ctx.beginPath();ctx.arc(p.x,p.y,p.size,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+if(p.flagged&&showFlags){
+ctx.strokeStyle='rgba(255,68,68,0.5)';ctx.lineWidth=1;
+ctx.beginPath();ctx.arc(p.x,p.y,p.size+4,0,Math.PI*2);ctx.stroke();
+}
+});
+
+// E2EE badge
+if(!chatControl){
+ctx.fillStyle='rgba(0,255,136,0.1)';drawRoundedRect(ctx,W/2-100,H/2-20,200,40,8);ctx.fill();
+ctx.fillStyle='#00ff88';ctx.font='bold 14px monospace';ctx.textAlign='center';
+ctx.fillText('🔒 TRUE E2EE — ISP CANNOT READ MESSAGES',W/2,H/2+5);
+}
+
+// Stats overlay
+ctx.fillStyle='rgba(10,14,26,0.7)';drawRoundedRect(ctx,10,10,160,80,6);ctx.fill();
+ctx.font='11px monospace';ctx.textAlign='left';
+ctx.fillStyle='#889';ctx.fillText('Active Particles',18,28);
+ctx.fillStyle='#00aaff';ctx.fillText(String(particles.length),18,46);
+ctx.fillStyle='#889';ctx.fillText('Total Sent',18,64);
+ctx.fillStyle='#c8d6e5';ctx.fillText(String(totalMessages),18,82);
+}
+
+// === DRAW: Scanner Mode ===
+function drawScanner(){
+ctx.clearRect(0,0,W,H);
+drawGrid();
+
+// Draw user columns on left
+const colX=W*0.1;
+networkNodes.filter(n=>n.type==='user').forEach((n,i)=>{
+const p=nodePos(n);
+ctx.fillStyle='#1a2244';drawRoundedRect(ctx,colX-50,p.y-15,100,30,4);ctx.fill();
+ctx.fillStyle='#889';ctx.font='10px monospace';ctx.textAlign='center';
+ctx.fillText(n.label,colX,p.y+3.5);
+});
+
+// Scanner sweep beam
+scanAngle+=0.02*speedMul;
+if(scanAngle>Math.PI*2)scanAngle-=Math.PI*2;
+const sx=W*0.5+Math.cos(scanAngle)*W*0.45;
+const sy=W*0.5+Math.sin(scanAngle)*H*0.45;
+
+// Glow
+const grad=ctx.createRadialGradient(sx,sy,0,sx,sy,80);
+grad.addColorStop(0,'rgba(255,102,68,0.3)');
+grad.addColorStop(0.5,'rgba(255,102,68,0.1)');
+grad.addColorStop(1,'rgba(255,102,68,0)');
+ctx.fillStyle=grad;
+ctx.beginPath();ctx.arc(sx,sy,80,0,Math.PI*2);ctx.fill();
+
+// Crosshair
+ctx.strokeStyle='rgba(255,102,68,0.6)';ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(sx-30,sy);ctx.lineTo(sx+30,sy);ctx.stroke();
+ctx.beginPath();ctx.moveTo(sx,sy-30);ctx.lineTo(sx,sy+30);ctx.stroke();
+ctx.strokeStyle='rgba(255,102,68,0.4)';
+ctx.beginPath();ctx.arc(sx,sy,20,0,Math.PI*2);ctx.stroke();
+
+// Check for keyword hits
+if(chatControl&&rng()<0.03*speedMul){
+const kw=rngPick(keywords);
+const target=rngPick(networkNodes.filter(n=>n.type==='user'));
+addEvent(`🔍 Scanner detected "${kw}" near ${target.label}`,'hit');
+}
+
+// Scanned messages floating
+const msgs=particles.filter(p=>p.progress>0.5);
+msgs.forEach((p,i)=>{
+const alpha=0.3+0.3*Math.sin(time*2+i);
+ctx.fillStyle=p.matchedKw?`rgba(255,102,68,${alpha})`:`rgba(0,170,255,${alpha*0.5})`;
+ctx.font='9px monospace';ctx.textAlign='center';
+ctx.fillText(p.msg.length>14?p.msg.slice(0,14)+'…':p.msg,sx+(i%3-1)*40,sy+40+i*14);
+});
+
+// Scanned list
+ctx.fillStyle='rgba(10,14,26,0.7)';drawRoundedRect(ctx,W/2+40,H*0.1,200,H*0.75,6);ctx.fill();
+ctx.fillStyle='#ff6644';ctx.font='bold 11px monospace';ctx.textAlign='left';
+ctx.fillText('🔍 SCAN RESULTS',W/2+50,H*0.1+20);
+ctx.fillStyle='#667';ctx.font='10px monospace';
+ctx.fillText('Keywords: '+keywords.join(', '),W/2+50,H*0.1+40);
+ctx.fillText('Total Scanned: '+scannedCount,W/2+50,H*0.1+58);
+ctx.fillText('Flagged: '+flaggedCount,W/2+50,H*0.1+76);
+
+// Detected keywords
+ctx.fillStyle='#889';ctx.fillText('Detected:',W/2+50,H*0.1+100);
+keywords.forEach((kw,i)=>{
+ctx.fillStyle='#ffaa00';ctx.fillText('  ✓ '+kw,W/2+60,H*0.1+118+i*16);
+});
+
+// Detection rate
+const rate=totalMessages>0?Math.round(flaggedCount/totalMessages*100):0;
+ctx.fillStyle=rate>30?'#ff4444':rate>15?'#ffaa00':'#00ff88';
+ctx.fillText('  Match Rate: '+rate+'%',W/2+60,H*0.1+150);
+}
+
+// === DRAW: Compare Mode ===
+function drawCompare(){
+ctx.clearRect(0,0,W,H);
+drawGrid();
+const mid=W/2;
+
+// Left: Chat Control ON
+ctx.fillStyle='rgba(255,68,68,0.05)';ctx.fillRect(0,0,mid,H);
+ctx.strokeStyle='rgba(255,68,68,0.2)';ctx.lineWidth=1;ctx.setLineDash([4,4]);
+ctx.beginPath();ctx.moveTo(mid,0);ctx.lineTo(mid,H);ctx.stroke();ctx.setLineDash([]);
+
+// Left header
+ctx.fillStyle='rgba(255,68,68,0.15)';drawRoundedRect(ctx,10,10,mid/2-10,36,6);ctx.fill();
+ctx.fillStyle='#ff4444';ctx.font='bold 12px monospace';ctx.textAlign='center';
+ctx.fillText('🔓 Chat Control ON — ISP Sees All',mid/4,33);
+
+// Right: Chat Control OFF
+ctx.fillStyle='rgba(0,255,136,0.05)';ctx.fillRect(mid,0,mid,H);
+ctx.fillStyle='rgba(0,255,136,0.15)';drawRoundedRect(mid+10,10,mid/2-10,36,6);ctx.fill();
+ctx.fillStyle='#00ff88';ctx.fillText('🔒 Chat Control OFF — True E2EE',mid+mid/4,33);
+
+if(!chatControl){
+// Draw ON state for comparison
+drawCompareON(1);
+}else{
+drawCompareON(0);
+drawCompareON(1);
+}
+
+// Comparison stats
+ctx.fillStyle='rgba(10,14,26,0.85)';drawRoundedRect(mid/2-80,H-140,160,130,6);ctx.fill();
+ctx.fillStyle='#c8d6e5';ctx.font='bold 11px monospace';ctx.textAlign='center';
+ctx.fillText('COMPARISON',mid/2,H-120);
+ctx.font='10px monospace';
+ctx.fillStyle='#ff4444';ctx.fillText('ON: '+scannedCount+' scanned',mid/2,H-100);
+ctx.fillStyle='#00ff88';ctx.fillText('OFF: ~0 scanned',mid/2,H-84);
+ctx.fillStyle='#ffaa00';ctx.fillText('Privacy Gap:',mid/2,H-64);
+ctx.fillStyle='#fff';ctx.fillText('ISP Visibility: ON → OFF',mid/2,H-48);
+const p=0.5+0.5*Math.sin(time*2);
+ctx.fillStyle='#00aaff';ctx.fillRect(mid/2-60,H-36,120*p,8);
+ctx.fillStyle='rgba(0,170,255,0.3)';ctx.fillRect(mid/2-60,H-36,120,8);
+}
+
+function drawCompareON(layer){
+const isLeft=layer===0;
+const ox=isLeft?0:W/2;
+const cy=H*0.5;
+
+// User nodes
+for(let i=0;i<3;i++){
+const x=ox+30+i*50;
+const y=cy-60+i*50;
+ctx.shadowColor='#00ccff';ctx.shadowBlur=8;
+ctx.fillStyle='#00ccff';ctx.beginPath();ctx.arc(x,y,12,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+ctx.fillStyle='#fff';ctx.font='8px monospace';ctx.textAlign='center';
+ctx.fillText(['Alice','Bob','Carol'][i],x,y+3);
+}
+
+// ISP node
+const ispx=ox+140;
+ctx.shadowColor=COLORS.isp;ctx.shadowBlur=12;
+ctx.fillStyle='#00aaff';ctx.beginPath();ctx.arc(ispx,cy,18,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+ctx.fillStyle='#0a0e1a';ctx.font='bold 8px monospace';ctx.textAlign='center';
+ctx.fillText('ISP',ispx,cy+3);
+
+// Scanning beam on ISP
+if(chatControl||layer===1){
+ctx.strokeStyle='rgba(255,102,68,0.4)';ctx.lineWidth=1;
+ctx.strokeRect(ispx-25,cy-25,50,50);
+}
+
+// Particles flowing
+const flowT=(time*0.5+i*0.33+layer*0.5)%1;
+for(let i=0;i<3;i++){
+const px=ispx-110*(1-flowT)+30*i;
+const py=cy-30+i*30;
+const col=chatControl&&rng()<0.3?COLORS.flag:COLORS.encrypted;
+ctx.fillStyle=col;
+ctx.beginPath();ctx.arc(px,py,3,0,Math.PI*2);ctx.fill();
+}
+
+// Keyword boxes near ISP
+if(chatControl||layer===1){
+keywords.forEach((kw,ki)=>{
+const bx=ispx+30;
+const by=cy-20+ki*16;
+ctx.fillStyle='rgba(255,68,68,0.2)';drawRoundedRect(ctx,bx,by,50,12,3);ctx.fill();
+ctx.fillStyle='#ff6644';ctx.font='7px monospace';ctx.textAlign='left';
+ctx.fillText(kw,bx+4,by+9);
+});
+}
+
+// Server
+ctx.shadowColor=COLORS.server;ctx.shadowBlur=10;
+ctx.fillStyle='#00ff88';ctx.beginPath();
+ctx.arc(ox+200,cy,14,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;
+ctx.fillStyle='#0a0e1a';ctx.font='bold 7px monospace';ctx.textAlign='center';
+ctx.fillText('SERVER',ox+200,cy+3);
+}
+
+// === Grid Background ===
+function drawGrid(){
+ctx.strokeStyle='rgba(0,170,255,0.04)';ctx.lineWidth=0.5;
+const gs=40;
+for(let x=0;x<W;x+=gs){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+for(let y=0;y<H;y+=gs){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+}
+
+// === HUD ===
+function updateHUD(){
+const hud=document.getElementById('hud');
+const rate=totalMessages>0?Math.round(flaggedCount/totalMessages*100):0;
+const cls=rate>30?'alert':rate>15?'warn':'val';
+hud.innerHTML=`
+<div><span class="label">Mode</span><span class="val">${mode.toUpperCase()}</span></div>
+<div><span class="label">Messages</span><span class="val">${totalMessages}</span></div>
+<div><span class="label">Flagged</span><span class="val ${cls}">${flaggedCount}</span></div>
+<div><span class="label">Match Rate</span><span class="val ${cls}">${rate}%</span></div>
+<div><span class="label">Chat Ctrl</span><span class="val" style="color:${chatControl?'#ff4444':'#00ff88'}">${chatControl?'ON':'OFF'}</span></div>
+`;
+}
+
+// === Event Log ===
+function renderLog(){
+const log=document.getElementById('log');
+log.innerHTML=events.slice(0,15).map(e=>`<div><span class="t">[${(e.t/60).toFixed(0)}:${((e.t%60)*10|0)}]</span> <span class="m ${e.type==='hit'?'hit':''}">${e.msg}</span></div>`).join('');
+}
+
+// === Mode Switching ===
+document.querySelectorAll('#controls button').forEach(btn=>{
+btn.addEventListener('click',()=>{
+document.querySelectorAll('#controls button').forEach(b=>b.classList.remove('active'));
+btn.classList.add('active');
+mode=btn.dataset.mode;
+addEvent(`Switched to ${mode} mode`);
+});
+});
+
+// Touch swipe
+let tx0=0;
+document.getElementById('canvas-wrap').addEventListener('touchstart',e=>{tx0=e.touches[0].clientX},{passive:true});
+document.getElementById('canvas-wrap').addEventListener('touchend',e=>{
+const dx=e.changedTouches[0].clientX-tx0;
+if(Math.abs(dx)>60){
+const modes=['network','messages','scanner','compare'];
+const idx=modes.indexOf(mode);
+const ni=dx>0?(idx+1)%modes.length:(idx-1+modes.length)%modes.length;
+mode=modes[ni];
+document.querySelectorAll('#controls button').forEach(b=>{b.classList.remove('active');if(b.dataset.mode===mode)b.classList.add('active')});
+addEvent(`Switched to ${mode} mode`);
+}
+},{passive:true});
+
+// Toggles
+document.getElementById('chk-control').addEventListener('change',e=>{
+chatControl=e.target.checked;
+addEvent(chatControl?'Chat Control ENABLED — scanning active':'Chat Control DISABLED — true E2EE');
+});
+
+document.getElementById('kw-input').addEventListener('change',e=>{
+keywords=e.target.value.split(',').map(k=>k.trim()).filter(Boolean);
+if(keywords.length===0)keywords=['cat','bitcoin','moon'];
+addEvent('Keywords updated: '+keywords.join(', '));
+});
+
+document.getElementById('speed').addEventListener('input',e=>{
+speedMul=parseFloat(e.target.value);
+document.getElementById('speed-val').textContent=speedMul+'×';
+});
+
+document.getElementById('chk-flags').addEventListener('change',e=>{
+showFlags=e.target.checked;
+});
+
+// === Main Loop ===
+let lastT=0;
+function loop(ts){
+const dt=Math.min((ts-lastT)/1000,0.1);
+lastT=ts;
+time+=dt;
+
+updateParticles(dt);
+
+switch(mode){
+case'network':drawNetwork();break;
+case'messages':drawMessages();break;
+case'scanner':drawScanner();break;
+case'compare':drawCompare();break;
+}
+
+updateHUD();
+renderLog();
+
+requestAnimationFrame(loop);
+}
+
+addEvent('Chat Control Visualizer loaded');
+addEvent('4 modes: Network/Messages/Scanner/Compare');
+addEvent('Swipe or click buttons to switch modes');
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
